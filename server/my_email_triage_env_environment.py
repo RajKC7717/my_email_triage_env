@@ -8,6 +8,11 @@ try:
 except ImportError:
     from models import MyEmailTriageAction, MyEmailTriageObservation
 
+def clamp(score: float) -> float:
+    """Scores must be strictly between 0 and 1, not 0.0 or 1.0"""
+    return round(max(0.05, min(0.95, score)), 2)
+
+
 EMAILS = [
     {
         "subject": "Invoice #4521 overdue",
@@ -69,7 +74,7 @@ def grade_classify(response: str, email: dict):
     response = response.lower().strip()
     correct = email["category"]
     if correct in response:
-        return 1.0, f"Correct! Category is '{correct}'."
+        return 0.95, f"Correct! Category is '{correct}'."
     partial = {
         "billing": ["payment", "invoice", "money"],
         "technical": ["server", "bug", "error", "password", "reset"],
@@ -79,7 +84,7 @@ def grade_classify(response: str, email: dict):
     for keyword in partial.get(correct, []):
         if keyword in response:
             return 0.5, f"Partially correct. Expected '{correct}'."
-    return 0.0, f"Incorrect. Expected category: '{correct}'."
+    return 0.05, f"Incorrect. Expected category: '{correct}'."
 
 
 def grade_extract(response: str, email: dict):
