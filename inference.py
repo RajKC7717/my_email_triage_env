@@ -3,24 +3,22 @@ import os
 import textwrap
 from typing import List
 from openai import OpenAI
+import httpx
 
 API_KEY = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
 API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
-TASK_NAME = os.getenv("TASK_NAME", "email-triage")
 BENCHMARK = os.getenv("BENCHMARK", "my_email_triage_env")
-MAX_STEPS = 3
 TEMPERATURE = 0.3
 MAX_TOKENS = 300
 SUCCESS_SCORE_THRESHOLD = 0.5
 
 SYSTEM_PROMPT = textwrap.dedent("""
-    You are an expert email triage assistant. You will be shown an email and given a specific task.
-    Tasks you may receive:
-    1. classify - Classify the email as: billing, technical, spam, or general. Reply with the category and a one-line reason.
-    2. extract - Extract urgency level (none/low/medium/high/critical) and list all action items.
-    3. draft_reply - Write a professional reply. If spam, say 'No reply needed' and why.
-    Be concise and direct. Reply only with what is asked.
+    You are an expert email triage assistant.
+    1. classify - Reply with exactly one of: billing, technical, spam, general. Add one-line reason.
+    2. extract - Reply with urgency level (none/low/medium/high/critical) and bullet list of action items.
+    3. draft_reply - Write a professional reply. If spam, write 'No reply needed' and explain why.
+    Be concise. Reply only with what is asked.
 """).strip()
 
 
@@ -38,16 +36,19 @@ def log_end(success, steps, score, rewards):
     print(f"[END] success={str(success).lower()} steps={steps} score={score:.3f} rewards={rewards_str}", flush=True)
 
 
-def get_agent_response(client: OpenAI, obs: dict) -> str:
-    feedback_line = f"Feedback on last response: {obs.get('feedback', '')}" if obs.get("feedback") else ""
+def get_agent_response(client, obs, task_name):
+    instructions = {
+        "classify": "Classify this email as exactly one of: billing, technical, spam, general. Give category and one-line reason.",
+        "extract": "Extract: (1) urgency level — none/low/medium/high/critical, (2) list all action items.",
+        "draft_reply": "Draft a professional reply. If spam, say 'No reply needed' and why.",
+    }
     user_prompt = textwrap.dedent(f"""
         From: {obs.get('email_sender', '')}
         Subject: {obs.get('email_subject', '')}
         Body: {obs.get('email_body', '')}
 
-        Task: {obs.get('task_name', '')}
-        Instruction: {obs.get('task_instruction', '')}
-        {feedback_line}
+        Task: {task_name}
+        Instruction: {instructions.get(task_name, '')}
 
         Your response:
     """).strip()
@@ -68,62 +69,69 @@ def get_agent_response(client: OpenAI, obs: dict) -> str:
         return "general"
 
 
-async def main():
-    import httpx
-
-    BASE_URL = os.getenv("ENV_URL", "http://localhost:8000")
-    client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
-
-    rewards: List[float] = []
+async def run_task(http, client, task_name):
+    rewards = []
     steps_taken = 0
-    score = 0.0
+    score = 0.05
     success = False
 
-    log_start(task=TASK_NAME, env=BENCHMARK, model=MODEL_NAME)
+    log_start(task=task_name, env=BENCHMARK, model=MODEL_NAME)
 
     try:
-        async with httpx.AsyncClient(base_url=BASE_URL, timeout=30) as http:
-            # Reset
-            reset_resp = await http.post("/reset", json={})
-            reset_data = reset_resp.json()
-            # Server returns: {"observation": {...}, "reward": 0, "done": false}
-            obs = reset_data.get("observation", reset_data)
+        # Reset environment
+        reset_resp = await http.post("/reset", json={})
+        if reset_resp.status_code != 200:
+            print(f"[DEBUG] Reset failed: {reset_resp.status_code}", flush=True)
+            log_end(success=False, steps=0, score=0.05, rewards=[0.05])
+            return 0.05
 
-            for step in range(1, MAX_STEPS + 1):
-                if obs.get("done", False):
-                    break
+        reset_data = reset_resp.json()
+        obs = reset_data.get("observation", reset_data)
 
-                response = get_agent_response(client, obs)
+        # Force the correct task by stepping through until we reach it
+        # OR just send the task name in our response so grader knows
+        # We send task_name as part of action so environment routes correctly
+        response = get_agent_response(client, obs, task_name)
 
-                # Server expects: {"action": {"response": "..."}}
-                step_resp = await http.post("/step", json={"action": {"response": response}})
+        step_resp = await http.post("/step", json={"action": {"response": response, "task": task_name}})
 
-                if step_resp.status_code != 200:
-                    print(f"[DEBUG] Step {step} HTTP {step_resp.status_code}: {step_resp.text[:500]}", flush=True)
-                    break
+        if step_resp.status_code != 200:
+            print(f"[DEBUG] Step error {step_resp.status_code}: {step_resp.text[:200]}", flush=True)
+            log_end(success=False, steps=0, score=0.05, rewards=[0.05])
+            return 0.05
 
-                step_data = step_resp.json()
-                # Server returns: {"observation": {...}, "reward": X, "done": bool}
-                obs = step_data.get("observation", {})
-                reward = float(step_data.get("reward", 0.0))
-                done = step_data.get("done", False)
+        step_data = step_resp.json()
+        obs_after = step_data.get("observation", {})
+        reward = float(step_data.get("reward", obs_after.get("reward", 0.05)))
+        done = step_data.get("done", obs_after.get("done", True))
 
-                rewards.append(reward)
-                steps_taken = step
+        # Clamp strictly between 0 and 1
+        reward = max(0.05, min(0.95, reward))
+        rewards.append(reward)
+        steps_taken = 1
 
-                log_step(step=step, action=response, reward=reward, done=done, error=None)
+        log_step(step=1, action=response, reward=reward, done=done, error=None)
 
-                if done:
-                    break
-
-        score = sum(rewards) / MAX_STEPS if MAX_STEPS > 0 else 0.0
-        score = min(max(score, 0.0), 1.0)
+        score = reward
         success = score >= SUCCESS_SCORE_THRESHOLD
 
     except Exception as e:
-        print(f"[DEBUG] Error: {e}", flush=True)
+        print(f"[DEBUG] Task '{task_name}' error: {e}", flush=True)
+        rewards = [0.05]
+        score = 0.05
     finally:
         log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
+
+    return score
+
+
+async def main():
+    BASE_URL = os.getenv("ENV_URL", "http://localhost:8000")
+    client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
+
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=60) as http:
+        for task_name in ["classify", "extract", "draft_reply"]:
+            await run_task(http, client, task_name)
 
 
 if __name__ == "__main__":

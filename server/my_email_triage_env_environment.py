@@ -162,18 +162,21 @@ class MyEmailTriageEnvironment(Environment):
         self._step_count += 1
         response = action.response
 
-        if self._current_task == "classify":
+        # If action specifies a task, use that grader directly
+        task_to_grade = getattr(action, 'task', None) or self._current_task
+
+        if task_to_grade == "classify":
             score, feedback = grade_classify(response, self._current_email)
-        elif self._current_task == "extract":
+        elif task_to_grade == "extract":
             score, feedback = grade_extract(response, self._current_email)
         else:
             score, feedback = grade_draft_reply(response, self._current_email)
 
-        self._task_index += 1
-        done = self._task_index >= len(TASKS)
+        # Clamp strictly between 0 and 1
+        score = max(0.05, min(0.95, score))
 
-        if not done:
-            self._current_task = TASKS[self._task_index]
+        self._task_index += 1
+        done = True  # one step per task
 
         return self._make_obs(feedback=feedback, done=done, reward=score)
 
