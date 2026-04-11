@@ -4,4 +4,13 @@ type: space
 runtime: fastapi
 app: server.app:app
 port: 8000
-
+tasks:
+  - name: classify
+    description: Classify an email into billing, technical, spam, or general
+    difficulty: easy
+  - name: extract
+    description: Extract urgency level and action items from an email
+    difficulty: medium
+  - name: draft_reply
+    description: Draft a professional reply to an email
+    difficulty: hard
